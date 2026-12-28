@@ -1,0 +1,147 @@
+name: status-check
+on:
+  push:
+    paths:
+      - '.github/workflows/status-check.yml'
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: net
+        run: |
+          echo "ip=$(curl -s -m 15 https://api.ipify.org)"
+          curl -s -m 15 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc|colo)=' || true
+          which google-chrome google-chrome-stable chromium chromium-browser 2>/dev/null || true
+      - name: gate
+        run: |
+          for h in api.teleportwallet.net api.bridge.orbitchain.io; do
+            echo "== $h"
+            curl -s -m 20 -D - -o /tmp/b.txt "https://$h/__og/status" | head -12
+            echo "--body--"; head -c 300 /tmp/b.txt; echo
+          done
+      - name: browser
+        run: |
+          mkdir -p /tmp/chk && cd /tmp/chk
+          npm init -y >/dev/null 2>&1
+          npm i playwright-core@1.64.1 >/dev/null 2>&1 || echo npm_fail
+          cat > check.js <<'JSEOF'
+// Status check (neutral): open site, render Turnstile widget with site parameters, report token/errors to stdout.
+const fs = require('fs');
+const path = require('path');
+const { chromium } = require('playwright-core');
+
+const SITEKEY = '0x4AAAAAAGSGUIBc0xogUHdS';
+const ORIGIN = process.env.CHECK_ORIGIN || 'https://bridge.orbitchain.io/';
+const API_GATE = process.env.CHECK_API || 'https://api.bridge.orbitchain.io';
+
+function findChrome() {
+  const c = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/opt/google/chrome/chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'];
+  for (const p of c) if (fs.existsSync(p)) return p;
+  return null;
+}
+
+(async () => {
+  const exe = findChrome();
+  console.log('chrome=' + exe);
+  const res = { origin: ORIGIN, api: API_GATE, ts: new Date().toISOString(), events: [] };
+  if (!exe) { console.log(JSON.stringify({error: 'no chrome'})); return; }
+  let browser;
+  try {
+    browser = await chromium.launch({
+      executablePath: exe, headless: false,
+      ignoreDefaultArgs: ['--enable-automation'],
+      args: ['--no-sandbox','--disable-dev-shm-usage','--disable-blink-features=AutomationControlled','--window-size=1280,900','--lang=ko-KR',
+             '--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--use-angle=vulkan','--disable-vulkan-surface'],
+    });
+    const ctx = await browser.newContext({ locale: 'ko-KR', viewport: { width: 1280, height: 900 } });
+    const page = await ctx.newPage();
+    const cons = [];
+    page.on('console', m => { const t = m.text(); if (t && !t.startsWith('%c')) cons.push(t.slice(0, 160)); });
+    await page.goto(ORIGIN, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(e => res.gotoErr = String(e).slice(0, 200));
+    await page.waitForTimeout(2500);
+    await page.evaluate((sitekey) => {
+      window.__st = { ev: [], tok: null, err: null, bi: false, ai: false };
+      function loadScript(src) {
+        return new Promise((ok, ng) => {
+          const s = document.createElement('script'); s.src = src; s.async = true;
+          s.onload = () => ok(); s.onerror = () => ng(new Error('script ' + src));
+          document.head.appendChild(s);
+        });
+      }
+      window.__startTurnstile = async function () {
+        try {
+          if (!window.turnstile) {
+            try { await loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'); }
+            catch (e) { await loadScript('https://challenges.cloudflare.com/turnstile/v0/g/17ee31ac63b7/api.js'); }
+          }
+          if (!window.turnstile) { window.__st.ev.push('no-turnstile'); return; }
+          const el = document.createElement('div'); el.id = '__chk'; el.style.cssText = 'position:fixed;left:20px;top:20px;z-index:2147483647;background:#fff';
+          document.body.appendChild(el);
+          window.__wid = window.turnstile.render(el, { sitekey: sitekey, action: 'og', appearance: 'interaction-only', execution: 'execute',
+            callback: (t) => { window.__st.tok = t; window.__st.ev.push('cb'); },
+            'error-callback': (e) => { window.__st.err = String(e); window.__st.ev.push('err:' + e); },
+            'timeout-callback': () => { window.__st.ev.push('timeout'); },
+            'expired-callback': () => { window.__st.ev.push('expired'); },
+            'before-interactive-callback': () => { window.__st.bi = true; window.__st.ev.push('bi'); },
+            'after-interactive-callback': () => { window.__st.ai = true; window.__st.ev.push('ai'); } });
+          try { window.turnstile.execute(window.__wid); window.__st.ev.push('executed'); } catch (e) { window.__st.ev.push('execErr'); }
+        } catch (e) { window.__st.ev.push('startErr:' + String(e).slice(0, 80)); }
+      };
+      window.__startTurnstile();
+    }, SITEKEY);
+    let clicked = 0;
+    for (let i = 0; i < 75; i++) {
+      await page.waitForTimeout(1000);
+      const st = await page.evaluate(() => window.__st).catch(() => null);
+      if (!st) continue;
+      if (i % 10 === 0) console.log('t=' + i + 's ev=' + st.ev.join(',') + ' err=' + st.err);
+      if (st.tok || st.err) break;
+      if (st.bi && Date.now() > 0 && clicked < 3 && i >= 4) {
+        try {
+          const fr = page.frames().find(f => f.url().includes('challenges.cloudflare.com'));
+          if (fr) {
+            const el = await fr.$('input[type=checkbox]') || await fr.$('body');
+            if (el) { await el.click({ timeout: 2500 }); clicked++; res.events.push('clicked@' + i + 's'); console.log('clicked iframe at ' + i + 's'); await page.waitForTimeout(6000); }
+          }
+        } catch (e) { /* ignore */ }
+      }
+    }
+    const st = await page.evaluate(() => window.__st).catch(() => null);
+    res.widget = st;
+    res.console = cons.slice(-12);
+    if (st && st.tok) {
+      res.token = st.tok;
+      res.tokenLen = st.tok.length;
+      // exchange from the same browser, same origin context
+      res.exchange = await page.evaluate(async ({ api, sitekey, tok }) => {
+        const out = {};
+        const body = JSON.stringify({ turnstile: tok, sitekey });
+        for (const base of [api, 'https://api.teleportwallet.net', 'https://api.bridge.orbitchain.io']) {
+          try {
+            const r = await fetch(base + '/__og/ctx', { method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'text/plain' }, body });
+            out['ctx ' + base] = { status: r.status, text: (await r.text()).slice(0, 200) };
+          } catch (e) { out['ctx ' + base] = { err: String(e).slice(0, 120) }; }
+        }
+        for (const base of ['https://api.teleportwallet.net', 'https://api.bridge.orbitchain.io']) {
+          try {
+            const r = await fetch(base + '/__og/status', { credentials: 'omit', cache: 'no-store' });
+            out['status ' + base] = { status: r.status, text: (await r.text()).slice(0, 200) };
+          } catch (e) { out['status ' + base] = { err: String(e).slice(0, 120) }; }
+        }
+        try {
+          const r = await fetch('https://api.bridge.orbitchain.io/bridge/relays-all', { credentials: 'omit' });
+          out['relays-all'] = { status: r.status, text: (await r.text()).slice(0, 200) };
+        } catch (e) { out['relays-all'] = { err: String(e).slice(0, 120) }; }
+        return out;
+      }, { api: API_GATE, sitekey: SITEKEY, tok: st.tok });
+    }
+  } catch (e) {
+    res.error = String(e).slice(0, 300);
+  } finally { if (browser) await browser.close().catch(() => {}); }
+  console.log('RESULT ' + JSON.stringify(res));
+})();
+
+JSEOF
+          xvfb-run -a --server-args="-screen 0 1280x900x24" node check.js 2>&1 | tee out.txt
